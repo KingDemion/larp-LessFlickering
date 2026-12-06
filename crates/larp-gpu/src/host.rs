@@ -7372,6 +7372,9 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        for handle in crate::texevents::nomem_due(finished()) {
+            crate::descriptor::mirror_now(handle);
+        }
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
