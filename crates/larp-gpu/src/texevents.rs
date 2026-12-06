@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1956,6 +1956,22 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
+    // A no-memory record (address 0) can overwrite a shader-visible slot
+    // while lists from earlier submissions still read it. Keep the old slot
+    // until those submissions finish and the title's two-frame linger passes.
+    if defer_nomem() {
+        let bypass = NOMEM_BYPASS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+        let tracked = with_registry(|r| r.by_handle.contains_key(&handle) || r.lingering.contains_key(&handle));
+        if address(desc) == 0 && !bypass && !tracked {
+            // Keep only the latest write for this slot: an older no-memory
+            // write must not make a newer one safe before its submission ends.
+            NOMEM_DEFER.lock().unwrap_or_else(|e| e.into_inner())
+                .insert(handle, (crate::host::started(), crate::frame::current()));
+            return Hold::Keep;
+        }
+        // A later nonzero record supersedes any deferred no-memory write.
+        NOMEM_DEFER.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    }
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
         && h.key == key
@@ -2197,6 +2213,45 @@ static LINGERING: AtomicU64 = AtomicU64::new(0);
 /// range's last view and its free (`g_frame_render_counter + 2`).
 const LINGER_FRAMES: u64 = 2;
 
+/// Optional workaround for title view slots rewritten with a no-memory
+/// record while earlier GPU submissions may still read those slots.
+static DEFER_NOMEM: OnceLock<bool> = OnceLock::new();
+fn defer_nomem() -> bool {
+    *DEFER_NOMEM.get_or_init(|| {
+        std::env::var("LARP_DEFER_NOMEM")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// By slot: the latest no-memory write's submission and frame.
+static NOMEM_DEFER: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+/// Slots whose delay has ended; the next mirror is allowed through hold().
+static NOMEM_BYPASS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Deferred slots whose earlier submissions have finished and whose
+/// two-frame lifetime has passed. Their current record is mirrored by the drain.
+pub(crate) fn nomem_due(finished: u64) -> Vec<u64> {
+    if !defer_nomem() {
+        return Vec::new();
+    }
+    let frame = crate::frame::current();
+    let mut due = Vec::new();
+    {
+        let mut pending = NOMEM_DEFER.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|&handle, &(started, since)| {
+            let over = started <= finished && since.saturating_add(LINGER_FRAMES) <= frame;
+            if over {
+                due.push(handle);
+            }
+            !over
+        });
+    }
+    if !due.is_empty() {
+        NOMEM_BYPASS.lock().unwrap_or_else(|e| e.into_inner()).extend(due.iter().copied());
+    }
+    due
+}
+
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
 /// console's slot goes on naming that memory until the title writes the
@@ -2352,6 +2407,10 @@ pub fn unmapped(at: usize, len: usize) {
 /// slot back ([`slot_returning`]). Where `desc_view_pool_free` is not
 /// detoured this is never called.
 pub(crate) fn slot_freed(handle: u64) {
+    // A freed slot may be returned to the pool and reused before its deferred
+    // no-memory write becomes due; never mirror a stale pending handle.
+    NOMEM_DEFER.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    NOMEM_BYPASS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     let began = crate::host::started();
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
