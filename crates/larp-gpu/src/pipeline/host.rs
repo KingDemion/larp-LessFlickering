@@ -762,6 +762,7 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let label = format!("{shaders:?}");
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -790,7 +791,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || label.clone());
             let group_base = bound.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -803,7 +804,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: label,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -990,6 +991,37 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        #[cfg(feature = "diagnostics")]
+        let state = {
+            let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+            let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                format!(
+                    "fail {} depth-fail {} pass {} func {}",
+                    f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                )
+            };
+            let bounds = if depth_bounds { " bounds true" } else { "" };
+            format!(
+                "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                d.DepthEnable.as_bool(),
+                d.DepthWriteMask.0,
+                d.DepthFunc.0,
+                d.StencilEnable.as_bool(),
+                d.StencilReadMask,
+                d.StencilWriteMask,
+                face(&d.FrontFace),
+                face(&d.BackFace),
+                r.CullMode.0,
+                r.FrontCounterClockwise.as_bool(),
+                b.BlendEnable.as_bool(),
+                b.SrcBlend.0,
+                b.DestBlend.0,
+                b.BlendOp.0,
+                b.RenderTargetWriteMask
+            )
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let state = String::new();
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1005,34 +1037,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            group_base: None,
+            state,
         })
     }
 }
