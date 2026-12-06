@@ -4041,6 +4041,14 @@ pub(crate) fn late() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_none())
 }
 
+/// Whether presents use the synchronous path instead of being sent ahead
+/// while the CPU records later frames. This is a diagnostic workaround for
+/// drivers or titles that flicker when several presents are in flight.
+fn sync_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GPU_SYNC_PRESENT").map(|value| value != "0").unwrap_or(true))
+}
+
 /// Told when something joins [`LINE`], for the thread that lands flights
 /// ([`late`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.
@@ -14010,7 +14018,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let slot = if late() && !read_now && !sync_present() {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
