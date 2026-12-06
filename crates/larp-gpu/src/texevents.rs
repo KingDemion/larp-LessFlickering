@@ -2213,13 +2213,14 @@ static LINGERING: AtomicU64 = AtomicU64::new(0);
 /// range's last view and its free (`g_frame_render_counter + 2`).
 const LINGER_FRAMES: u64 = 2;
 
-/// Optional workaround for title view slots rewritten with a no-memory
+/// Workaround for title view slots rewritten with a no-memory
 /// record while earlier GPU submissions may still read those slots.
+/// Enabled by default; set LARP_DEFER_NOMEM=0 to disable.
 static DEFER_NOMEM: OnceLock<bool> = OnceLock::new();
 fn defer_nomem() -> bool {
     *DEFER_NOMEM.get_or_init(|| {
-        std::env::var("LARP_DEFER_NOMEM")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        !std::env::var("LARP_DEFER_NOMEM")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
     })
 }
 
