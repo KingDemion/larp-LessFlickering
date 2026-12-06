@@ -82,7 +82,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PERF_OVERLAY` | `1` (any non-empty value except `0`) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
-| `LARP_GPU_SYNC_PRESENT` | `1` | unset (off) | Diagnostic workaround for presentation flicker: waits for each GPU present submission to finish before continuing instead of allowing the CPU to queue presents ahead. May reduce performance; restart the game after changing it. |
+| `LARP_GPU_SYNC_PRESENT` | `0`, `1` | `1` (on) | Diagnostic workaround for presentation flicker: waits for each GPU present submission to finish before continuing instead of allowing the CPU to queue presents ahead. Set `0` to restore the asynchronous path. May reduce performance; restart the game after changing it. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
