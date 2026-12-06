@@ -2238,10 +2238,11 @@ pub(crate) fn nomem_due(finished: u64) -> Vec<u64> {
     let mut due = Vec::new();
     {
         let mut pending = NOMEM_DEFER.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|&handle, &(started, since)| {
+        pending.retain(|handle, state| {
+            let (started, since) = *state;
             let over = started <= finished && since.saturating_add(LINGER_FRAMES) <= frame;
             if over {
-                due.push(handle);
+                due.push(*handle);
             }
             !over
         });
