@@ -4046,7 +4046,7 @@ pub(crate) fn late() -> bool {
 /// drivers or titles that flicker when several presents are in flight.
 fn sync_present() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_GPU_SYNC_PRESENT").is_some())
+    *ON.get_or_init(|| std::env::var("LARP_GPU_SYNC_PRESENT").map(|value| value != "0").unwrap_or(true))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
