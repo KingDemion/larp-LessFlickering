@@ -763,6 +763,8 @@ impl HostPipeline {
         };
         if compute.is_some() {
             let label = format!("{shaders:?}");
+            super::blobs::label(label.clone());
+            let bound = build_stages(&stages);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
