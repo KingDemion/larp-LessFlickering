@@ -713,20 +713,3 @@ pub(crate) fn sweep_idle() {
 
 /// Evicts numbered copies that have not been named in the last [`IDLE_FRAMES`]
 /// frames so their backing 4 MiB buffers and heap slot references can be released.
-pub(crate) fn sweep_idle() {
-    let mut guard = memory();
-    let Some(m) = guard.as_mut() else {
-        return;
-    };
-    let now = crate::frame::current();
-    m.now = now;
-    let idle: Vec<usize> = m
-        .copies
-        .iter()
-        .enumerate()
-        .filter_map(|(n, c)| c.as_ref().filter(|c| c.used.get() + IDLE_FRAMES <= now).map(|_| n))
-        .collect();
-    for n in idle {
-        m.give_back(n);
-    }
-}

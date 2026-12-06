@@ -3127,27 +3127,6 @@ fn trim_spare() {
 
 /// Drops excess idle scratch chunks from [`SPARE`] during periodic sweeps,
 /// keeping up to [`SPARE_SWEEP_MOST`] (or 0 when card VRAM exceeds target).
-fn trim_spare() {
-    let target = if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
-        0
-    } else {
-        SPARE_SWEEP_MOST
-    };
-    let mut freed = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        while spare.bytes > target && !spare.kept.is_empty() {
-            let (chunk, size) = spare.kept.remove(0);
-            spare.bytes -= size;
-            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-            freed.push(chunk);
-        }
-    }
-    drop(freed);
-}
 
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
