@@ -557,6 +557,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Precomputed `(param, dword)` of `USER_GROUP_BASE` for compute pipelines
+    /// (`draw::group_base`).
+    pub(crate) group_base: Option<(u32, u32)>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1038,6 +1041,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                group_base,
             });
         }
         let g = g.expect("checked above");
@@ -1094,6 +1098,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                group_base: None,
             });
         }
 
