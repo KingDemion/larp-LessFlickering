@@ -711,5 +711,3 @@ pub(crate) fn sweep_idle() {
     }
 }
 
-/// Evicts numbered copies that have not been named in the last [`IDLE_FRAMES`]
-/// frames so their backing 4 MiB buffers and heap slot references can be released.
