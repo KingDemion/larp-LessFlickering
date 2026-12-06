@@ -1037,7 +1037,6 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            group_base: None,
             state,
         })
     }
