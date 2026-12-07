@@ -14238,6 +14238,10 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+
+                    // Do not let the CPU start another frame while this present's GPU
+                    // submission is still running. This deliberately disables frame overlap.
+                    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown);
                 }
             }
             p.meter.frame(p.hwnd);
