@@ -6608,7 +6608,9 @@ pub(crate) fn settle_for_suspend() {
 pub(crate) fn settle_at_present() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_SETTLE_AT_PRESENT");
+        // Enabled by default; an explicit off word opts out.
+        let on = std::env::var_os("LARP_SETTLE_AT_PRESENT")
+            .is_none_or(|_| larp_core::switch::on("LARP_SETTLE_AT_PRESENT"));
         if on {
             tracing::info!("late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)");
         }
