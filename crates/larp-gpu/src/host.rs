@@ -2532,19 +2532,25 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            Some(host)
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                Some(host)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    // The thread of memory made ahead starts once the host is published, so
+    // its first jobs find it (and the card's budget) there.
+    if host.is_some() {
+        crate::ahead::start_once();
+    }
+    host
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -3209,11 +3215,6 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(
-            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
-        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -7999,19 +8000,14 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut released_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // outside `SMALL_LISTS` (allocator drop resets the allocator).
+            // Those whose submission has finished give their allocators back.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    released_leases.push(l);
-                }
+                *lease = None;
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(released_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8178,18 +8174,10 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
-                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
-                for send in &owned {
-                    let raw = send.copy.buffer.as_raw();
-                    if !seen.contains(&raw) {
-                        seen.push(raw);
-                        uav_barriers.push(uav_barrier_for(&send.copy.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -8265,19 +8253,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first (targeted per destination buffer).
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
-                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
-                for send in &owned {
-                    let raw = send.copy.buffer.as_raw();
-                    if !seen.contains(&raw) {
-                        seen.push(raw);
-                        uav_barriers.push(uav_barrier_for(&send.copy.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                // What shaders of submissions before wrote, first.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -11224,7 +11201,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
+        let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -11232,11 +11209,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                let ptr = std::sync::Arc::as_ptr(object);
-                if sent_objects.contains(&ptr) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
                     continue;
                 }
-                sent_objects.push(ptr);
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -12385,18 +12360,10 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(fills.len());
-                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(fills.len());
-                for (_, _, shadow, _, _) in &fills {
-                    let raw = shadow.buffer.as_raw();
-                    if !seen.contains(&raw) {
-                        seen.push(raw);
-                        uav_barriers.push(uav_barrier_for(&shadow.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -12714,15 +12681,14 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // Batch buffer transition + targeted source UAV barrier in one call.
             if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav_barrier_for(&shadow.buffer),
-                ]);
-            } else {
-                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
+            // What shaders of this list wrote to the copy before, first.
+            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -12874,13 +12840,10 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: visits the textures the list moved into a write
-    /// state since its reset without allocating a temporary `Vec`.
-    pub(crate) fn for_each_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
-        let d = self.deferred();
-        for (&k, c) in &d.wrote {
-            f(k, c);
-        }
+    /// For `crate::copyback`: the textures the list moved into a write
+    /// state since its reset, by resource, with their host copies.
+    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -12932,13 +12895,10 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: visits the readback objects' ranges the list
-    /// declared written since its reset without cloning the vector or its ranges.
-    pub(crate) fn for_each_readback_write(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
-        let d = self.deferred();
-        for w in &d.readbacks {
-            f(w);
-        }
+    /// For `crate::copyback`: the readback objects' ranges the list
+    /// declared written since its reset ([`HostList::note_readback`]).
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        self.deferred().readbacks.clone()
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -14363,6 +14323,36 @@ impl Host {
         }
     }
 
+    /// [`Host::upload_buffer`] in the upload heaps there are only
+    /// (`crate::heaps::buffer_existing`): no heap is made for it and nothing
+    /// is committed; a mapping the host refuses is `Failed`. For memory made
+    /// ahead (`crate::texevents`).
+    #[track_caller]
+    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+        use crate::heaps::Existing;
+        let buffer = match crate::heaps::buffer_existing(
+            &self.device,
+            crate::heaps::Kind::Upload,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE,
+        ) {
+            Existing::Placed(buffer) => buffer,
+            Existing::NoRoom => return Existing::NoRoom,
+            Existing::Failed => return Existing::Failed,
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+            return Existing::Failed;
+        }
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Existing::Placed((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -14801,6 +14791,9 @@ impl Meter {
                 at(&steps, 1.0),
             );
         }
+        // With it, what memory was made ahead, inline and committed (atomics
+        // only; the figures were sampled off this thread).
+        crate::ahead::line();
         times.clear();
         self.intervals = times;
     }
@@ -18150,7 +18143,11 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                // Said once: buffer objects' copies (`LARP_COPIES_PLACED`) reach this per copy.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
+                });
                 None
             }
         }
@@ -18225,19 +18222,6 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
-}
-
-pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
-    }
 }
 
 pub(crate) fn transition(

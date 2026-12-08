@@ -534,25 +534,14 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
-static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = g.len();
-    g.extend(ops);
-    if g.len() > before {
-        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
-    }
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    HAS_OPS.store(false, std::sync::atomic::Ordering::Release);
-    std::mem::take(&mut *g)
+    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -739,7 +728,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made (and zeroed) before the lock: every way through below keeps it,
+    // and zeroing megabytes under `MIPS` held up the other threads.
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -790,7 +782,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1485,17 +1476,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                #[allow(unused_mut)]
                 let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                #[cfg(feature = "diagnostics")]
-                                {
-                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
-                                }
+                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1823,14 +1810,9 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a frame (`Host::mips_send`),
-/// skipping per-submission mutex contention when nothing was queued since.
+/// The store's look at the card's memory once a submission
+/// (`Host::mips_send`).
 pub(crate) fn submission() {
-    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) == frame {
-        return;
-    }
     with_mips(|m| m.store.trim());
 }
 
