@@ -2279,11 +2279,19 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host GPU supports SM 6.2 native 16-bit floating-point shader ops
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`) on real
+/// hardware (excluding WARP, whose `fptrunc float to half` truncates toward zero
+/// and flushes subnormals).
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: override [`host_uses_native_f16`].
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
@@ -2334,6 +2342,21 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
+/// 16-bit floating-point arithmetic and conversions.
+pub fn set_host_uses_native_f16(enabled: bool) {
+    HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
+pub fn host_uses_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(native) = TEST_HOST_NATIVE_F16.get() {
+        return native;
+    }
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
