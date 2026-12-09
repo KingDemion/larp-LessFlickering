@@ -259,9 +259,12 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let want_rr = super::asked() && matches!(super::map(), Some(Ok(_)));
+    let map = super::asked().then(super::map).flatten().and_then(Result::ok);
+    if let Some(map) = map {
+        super::convert::prewarm(map);
+    }
     let want_probe = probe_frames();
-    if !want_rr && want_probe.is_none() {
+    if map.is_none() && want_probe.is_none() {
         return;
     }
     let count = slots.len().min(MAX_SLOTS);
@@ -285,7 +288,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     }
     let frame = crate::queue::presented() + 1;
     let resolved_slice = &resolved[..count];
-    if want_rr && let Some(Ok(map)) = super::map() && let Some(size) = fits(resolved_slice, map, depth_resource != 0) {
+    if let Some(map) = map && let Some(size) = fits(resolved_slice, map, depth_resource != 0) {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
             let mut formats = [0u32; MAX_SLOTS];

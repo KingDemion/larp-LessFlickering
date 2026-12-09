@@ -81,6 +81,7 @@ fn build() -> &'static [u8; 32] {
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
+        hash.update(&[u8::from(larp_shader::nv_wave64())]);
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");

@@ -66,6 +66,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    pub(crate) rr_free_heaps: Mutex<Vec<ID3D12DescriptorHeap>>,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
@@ -3241,6 +3242,7 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            rr_free_heaps: Mutex::new(Vec::new()),
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -7219,6 +7221,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    if us >= 60_000 {
+        tracing::info!(frame = crate::frame::current(), reason = why, elapsed_us = us, "slow relay wait");
+    }
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -10935,7 +10940,19 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = match self.submitted.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let start = std::time::Instant::now();
+                let guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                if elapsed_us >= 60_000 {
+                    tracing::info!(frame = crate::frame::current(), queue, elapsed_us, "slow submission lock");
+                }
+                guard
+            }
+        };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);

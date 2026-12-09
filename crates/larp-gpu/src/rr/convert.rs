@@ -229,6 +229,20 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
     }
 }
 
+/// Start preparing the configured conversion while the title is still recording
+/// earlier passes. The first dispatch shares the same OnceLock if it catches up.
+pub(super) fn prewarm(map: &Map) {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let kinds = Kinds::of(map);
+        let _ = std::thread::Builder::new().name("rr-conversion".into()).spawn(move || {
+            if let Some(host) = crate::host::host() {
+                let _ = made(&host.device, kinds);
+            }
+        });
+    });
+}
+
 pub(super) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
     pub view_format: u32,
@@ -294,13 +308,26 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5],
     Ok(made)
 }
 
+/// Held by the command list until reset, so a heap cannot be rewritten in flight.
+struct RecycleViews(&'static crate::host::Host, ID3D12DescriptorHeap);
+
+impl Drop for RecycleViews {
+    fn drop(&mut self) {
+        let mut free = self.0.rr_free_heaps.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < 16 {
+            free.push(self.1.clone());
+        }
+    }
+}
+
 fn make_views(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     outputs: &[ID3D12Resource; 5],
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
+    let device = &host.device;
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -309,12 +336,16 @@ fn make_views(
     };
     // SAFETY: creates a private shader-visible heap populated with live resources.
     unsafe {
-        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 11,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            ..Default::default()
-        })?;
+        let spare = host.rr_free_heaps.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let heap = match spare {
+            Some(heap) => heap,
+            None => device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 11,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?,
+        };
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let start = heap.GetCPUDescriptorHandleForHeapStart();
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
@@ -376,13 +407,13 @@ pub(super) fn record(
     };
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render)?;
-    let heap = make_views(&host.device, inputs, hit, color, &outputs)
+    let heap = make_views(host, inputs, hit, color, &outputs)
         .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
-    list.keep(&heap);
+    list.hold(Box::new(RecycleViews(host, heap.clone())));
 
     let (to_uav, to_srv) = barriers_for(&outputs);
     record_textures(&list.list, &to_uav);
@@ -402,6 +433,31 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers; run alone"]
+    fn conversion_recycles_heaps_after_the_recording_is_released() {
+        let host = crate::host::host().expect("D3D12 host");
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        prewarm(&map);
+        let texture = create_texture(&host.device, [8, 8], FORMAT).unwrap();
+        let inputs = std::array::from_fn(|_| Input { texture: &texture, view_format: FORMAT.0 as u32 });
+        let list = host.new_list().unwrap();
+        let free = || host.rr_free_heaps.lock().unwrap().len();
+        for _ in 0..2 {
+            record(&list, [8, 8], Kinds::of(&map), &inputs, None, None, None).unwrap();
+            record(&list, [8, 8], Kinds::of(&map), &inputs, None, None, None).unwrap();
+            assert_eq!(free(), 0);
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            assert_eq!(free(), 2);
+            list.open();
+        }
+        list.close();
+        // SAFETY: the live device reports whether either dispatch removed it.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
 
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {

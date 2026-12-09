@@ -576,6 +576,22 @@ fn emit_forms(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // `LARP_SHADER_NV_WAVE64=1`: before every other form, the program as the console runs
+        // it, its skips kept, the branches around its cross-lane code the console wave's and the
+        // two host waves exchanging there ([`widen`] on `p` itself, as `Rule::WaveWide` /
+        // `WaveWideMade` do for named programs). Not on a form with skips left out: there a
+        // host wave with no lane in EXEC can enter a loop only a lane in EXEC leaves, with its
+        // group barriers inside (the card losses `by_hash::Rule::WaveWideMade` names).
+        if nv_wave64_takes(crate::nv_wave64(), lower::host_nvidia(), by_hash::rule(c).is_some()) {
+            let again = widen(c, native, p, false, None);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+            let again = lower::with_made(|| widen(c, native, p, false, None));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
@@ -1223,4 +1239,27 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// Whether the `LARP_SHADER_NV_WAVE64` form is tried: the switch on, an NVIDIA host (AMD can
+/// run 32-lane waves too, untested there), and no rule of the program's own in [`by_hash`]
+/// (those stay ahead).
+fn nv_wave64_takes(switch: bool, nvidia: bool, has_rule: bool) -> bool {
+    switch && nvidia && !has_rule
+}
+
+#[cfg(test)]
+mod nv_wave64_tests {
+    use super::nv_wave64_takes;
+
+    #[test]
+    fn only_switched_on_nvidia_without_a_rule_of_its_own() {
+        for switch in [false, true] {
+            for nvidia in [false, true] {
+                for has_rule in [false, true] {
+                    assert_eq!(nv_wave64_takes(switch, nvidia, has_rule), switch && nvidia && !has_rule);
+                }
+            }
+        }
+    }
 }
